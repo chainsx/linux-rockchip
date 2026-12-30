@@ -7204,6 +7204,11 @@ static int rkcif_create_dummy_buf(struct rkcif_stream *stream)
 		}
 	}
 
+	/* The bridge's current timing can change between S_FMT and
+	 * STREAMON. Never map less than the negotiated DMA plane.
+	 */
+	if (device_property_read_bool(dev->dev, "pikvm,lt6911c"))
+		max_size = max(max_size, stream->pixm.plane_fmt[0].sizeimage);
 	dummy_buf->size = max_size;
 
 	dummy_buf->is_need_vaddr = true;
@@ -9262,6 +9267,22 @@ static void rkcif_attach_sync_mode(struct rkcif_device *cifdev)
 
 static void rkcif_monitor_reset_event(struct rkcif_device *dev);
 
+/* Called under the RK356x hardware lock. The dummy mapping is shared
+ * across all channels and cannot be replaced until the last DMA stops.
+ */
+static bool rkcif_hdmi_release_idle_buf(struct rkcif_stream *stream)
+{
+	struct rkcif_hw *hw = stream->cifdev->hw_dev;
+	int i;
+
+	lockdep_assert_held(&hw->dev_lock);
+	for (i = 0; i < hw->dev_num; i++)
+		if (atomic_read(&hw->cif_dev[i]->pipe.stream_cnt))
+			return false;
+	rkcif_destroy_dummy_buf(stream);
+	return true;
+}
+
 int rkcif_do_start_stream(struct rkcif_stream *stream, enum rkcif_stream_mode mode)
 {
 	struct rkcif_vdev_node *node = &stream->vnode;
@@ -9279,6 +9300,10 @@ int rkcif_do_start_stream(struct rkcif_stream *stream, enum rkcif_stream_mode mo
 	int on = 1;
 	struct rkmodule_channel_stream ch_stream;
 	u32 exp_mode;
+	bool hdmi = dev->chip_id == CHIP_RK3568_CIF &&
+		    mode == RKCIF_STREAM_MODE_CAPTURE &&
+		    device_property_read_bool(dev->dev, "pikvm,lt6911c");
+	bool pipe_opened = false;
 
 	v4l2_info(&dev->v4l2_dev, "stream[%d] start streaming\n", stream->id);
 
@@ -9394,6 +9419,14 @@ int rkcif_do_start_stream(struct rkcif_stream *stream, enum rkcif_stream_mode mo
 
 	}
 
+	/* A failed smaller mode may have left a stale DMA mapping. */
+	if (hdmi && hw_dev->dummy_buf.is_allocated &&
+	    hw_dev->dummy_buf.size < stream->pixm.plane_fmt[0].sizeimage &&
+	    !rkcif_hdmi_release_idle_buf(stream)) {
+		v4l2_err(v4l2_dev, "HDMI dummy buffer too small for active pipeline\n");
+		ret = -EBUSY;
+		goto destroy_buf;
+	}
 	if (dev->chip_id >= CHIP_RK3588_CIF)
 		mutex_lock(&hw_dev->dev_lock);
 	if (((dev->active_sensor && dev->active_sensor->mbus.type == V4L2_MBUS_BT656) ||
@@ -9417,6 +9450,8 @@ int rkcif_do_start_stream(struct rkcif_stream *stream, enum rkcif_stream_mode mo
 	if (stream->cur_stream_mode == RKCIF_STREAM_MODE_NONE) {
 		dev->sensor_linetime = rkcif_get_linetime(stream);
 		dev->readout_ns = dev->terminal_sensor.raw_rect.height * dev->sensor_linetime;
+		/* The BSP takes a power reference even if open fails. */
+		pipe_opened = true;
 		ret = dev->pipe.open(&dev->pipe, &node->vdev.entity, true);
 		if (ret < 0) {
 			v4l2_err(v4l2_dev, "open cif pipeline failed %d\n",
@@ -9510,6 +9545,10 @@ int rkcif_do_start_stream(struct rkcif_stream *stream, enum rkcif_stream_mode mo
 		if (ret < 0) {
 			v4l2_err(&dev->v4l2_dev, "start pipeline failed %d\n",
 				 ret);
+			if (hdmi) {
+				rkcif_stream_stop(stream);
+				goto disable_tasklet;
+			}
 			goto pipe_stream_off;
 		}
 
@@ -9564,12 +9603,21 @@ int rkcif_do_start_stream(struct rkcif_stream *stream, enum rkcif_stream_mode mo
 
 stop_stream:
 	rkcif_stream_stop(stream);
+	if (hdmi)
+		video_device_pipeline_stop(&node->vdev);
 pipe_stream_off:
 	dev->pipe.set_stream(&dev->pipe, false);
 
 disable_tasklet:
 	if (mode == RKCIF_STREAM_MODE_CAPTURE)
 		tasklet_disable(&stream->vb_done_tasklet);
+	/* Failed STREAMON has no matching STREAMOFF callback. Balance the
+	 * open and release the shared fallback only after DMA has stopped.
+	 */
+	if (hdmi && pipe_opened) {
+		dev->pipe.close(&dev->pipe);
+		rkcif_hdmi_release_idle_buf(stream);
+	}
 destroy_buf:
 	if (stream->curr_buf)
 		list_add_tail(&stream->curr_buf->queue, &stream->buf_head);
