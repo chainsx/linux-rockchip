@@ -11274,6 +11274,51 @@ static int rkcif_dqbuf(struct file *file, void *priv, struct v4l2_buffer *p)
 	return ret;
 }
 
+/* HDMI timing belongs to the bridge, not the CSI receiver. uStreamer
+ * negotiates timings and watches source changes on the capture fd.
+ */
+static int rkcif_query_dv_timings(struct file *file, void *fh,
+				  struct v4l2_dv_timings *timings)
+{
+	struct rkcif_stream *stream = video_drvdata(file);
+
+	return v4l2_subdev_call(stream->cifdev->terminal_sensor.sd, video,
+				query_dv_timings, timings);
+}
+
+static int rkcif_g_dv_timings(struct file *file, void *fh,
+			      struct v4l2_dv_timings *timings)
+{
+	struct rkcif_stream *stream = video_drvdata(file);
+
+	return v4l2_subdev_call(stream->cifdev->terminal_sensor.sd, video,
+				g_dv_timings, timings);
+}
+
+static int rkcif_s_dv_timings(struct file *file, void *fh,
+			      struct v4l2_dv_timings *timings)
+{
+	struct rkcif_stream *stream = video_drvdata(file);
+
+	if (vb2_is_busy(&stream->vnode.buf_queue))
+		return -EBUSY;
+	return v4l2_subdev_call(stream->cifdev->terminal_sensor.sd, video,
+				s_dv_timings, timings);
+}
+
+static void rkcif_hdmi_notify(struct v4l2_subdev *sd, unsigned int notification,
+			      void *arg)
+{
+	struct rkcif_device *dev = container_of(sd->v4l2_dev,
+					       struct rkcif_device, v4l2_dev);
+	const struct v4l2_event *event = arg;
+
+	if (notification == V4L2_DEVICE_NOTIFY_EVENT &&
+	    event->type == V4L2_EVENT_SOURCE_CHANGE &&
+	    sd == dev->terminal_sensor.sd)
+		v4l2_event_queue(&dev->stream[0].vnode.vdev, event);
+}
+
 static const struct v4l2_ioctl_ops rkcif_v4l2_ioctl_ops = {
 	.vidioc_reqbufs = vb2_ioctl_reqbufs,
 	.vidioc_querybuf = vb2_ioctl_querybuf,
@@ -11452,6 +11497,22 @@ static int rkcif_register_stream_vdev(struct rkcif_stream *stream,
 	mutex_init(&node->vlock);
 
 	vdev->ioctl_ops = &rkcif_v4l2_ioctl_ops;
+	if (stream->id == RKCIF_STREAM_MIPI_ID0 &&
+	    device_property_read_bool(dev->dev, "pikvm,lt6911c")) {
+		struct v4l2_ioctl_ops *ops;
+
+		ops = devm_kmemdup(dev->dev, vdev->ioctl_ops, sizeof(*ops),
+				   GFP_KERNEL);
+		if (!ops)
+			return -ENOMEM;
+		ops->vidioc_query_dv_timings = rkcif_query_dv_timings;
+		ops->vidioc_g_dv_timings = rkcif_g_dv_timings;
+		ops->vidioc_s_dv_timings = rkcif_s_dv_timings;
+		ops->vidioc_subscribe_event = v4l2_src_change_event_subscribe;
+		ops->vidioc_unsubscribe_event = v4l2_event_unsubscribe;
+		vdev->ioctl_ops = ops;
+		v4l2_dev->notify = rkcif_hdmi_notify;
+	}
 	vdev->release = video_device_release_empty;
 	vdev->fops = &rkcif_fops;
 	vdev->minor = -1;

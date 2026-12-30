@@ -3464,6 +3464,14 @@ static int __maybe_unused __rkcif_clr_unready_dev(void)
 	mutex_lock(&rkcif_dev_mutex);
 
 	list_for_each_entry(cif_dev, &rkcif_device_list, list) {
+		/* The HDMI bridge is a DKMS module. Pruning the D-PHY's
+		 * pending match before mounting root loses it permanently.
+		 * Let the normal async completion callback create the links.
+		 */
+		if (device_property_read_bool(cif_dev->dev, "pikvm,lt6911c")) {
+			dev_info(cif_dev->dev, "keeping async notifier for LT6911C\n");
+			continue;
+		}
 		v4l2_async_notifier_clr_unready_dev(&cif_dev->notifier);
 		if (!cif_dev->is_camera_over_bridge)
 			subdev_asyn_register_itf(cif_dev);

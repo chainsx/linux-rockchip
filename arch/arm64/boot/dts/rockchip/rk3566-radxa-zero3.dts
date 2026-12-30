@@ -58,6 +58,22 @@
 	pinctrl-0 = <&uart1m0_xfer &uart1m0_ctsn>;
 };
 
+/* Use the same UART2 pins for earlycon, the 8250 console and login. */
+&fiq_debugger {
+	status = "disabled";
+};
+
+&uart2 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart2m0_xfer>;
+	status = "okay";
+};
+
+/* Remains disabled until the four-lane HDMI overlay is applied. */
+&rkcif_mipi_lvds {
+	pikvm,lt6911c;
+};
+
 &sdmmc1 {
 	supports-sdio;
 	bus-width = <4>;
