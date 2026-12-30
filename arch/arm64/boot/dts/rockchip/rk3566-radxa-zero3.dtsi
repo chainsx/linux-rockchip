@@ -787,6 +787,7 @@
 };
 
 &sdmmc0 {
+	pikvm,sd-io-domain = <&pmu_io_domains>;
 	max-frequency = <150000000>;
 	supports-sd;
 	no-sdio;

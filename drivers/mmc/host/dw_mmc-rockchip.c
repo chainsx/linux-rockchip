@@ -8,6 +8,7 @@
 #include <linux/clk.h>
 #include <linux/mmc/host.h>
 #include <linux/of_address.h>
+#include <linux/of_platform.h>
 #include <linux/mmc/slot-gpio.h>
 #include <linux/pm_runtime.h>
 #include <linux/rockchip/cpu.h>
@@ -607,11 +608,28 @@ static int dw_mci_rockchip_probe(struct platform_device *pdev)
 {
 	const struct dw_mci_drv_data *drv_data;
 	const struct of_device_id *match;
+	struct device_node *domain;
 	int ret;
 	bool use_rpm = true;
 
 	if (!pdev->dev.of_node)
 		return -ENODEV;
+
+	/* A removable UHS card may switch VQMMC to 1.8 V before the PMU
+	 * has registered its voltage notifier. Wait for that supplier on
+	 * boards that explicitly request it; never force a card voltage.
+	 */
+	domain = of_parse_phandle(pdev->dev.of_node, "pikvm,sd-io-domain", 0);
+	if (domain) {
+		struct platform_device *supplier = of_find_device_by_node(domain);
+		bool ready = supplier && device_is_bound(&supplier->dev);
+
+		of_node_put(domain);
+		platform_device_put(supplier);
+		if (!ready)
+			return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
+					     "waiting for SD IO domain\n");
+	}
 
 	if ((!device_property_read_bool(&pdev->dev, "non-removable") &&
 	     !device_property_read_bool(&pdev->dev, "cd-gpios")) ||
