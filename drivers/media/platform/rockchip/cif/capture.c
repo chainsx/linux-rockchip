@@ -7542,10 +7542,21 @@ void rkcif_do_stop_stream(struct rkcif_stream *stream,
 			rkcif_stream_stop(stream);
 		}
 		if (stream->stopping == true) {
+			u32 input_status = 0;
+
 			v4l2_dbg(3, rkcif_debug, &dev->v4l2_dev,
 				 "stream[%d] need wait stream stop\n",
 				 stream->id);
 			if (mode == RKCIF_STREAM_MODE_TOISP && dev->sditf[0]->is_toisp_off)
+				ret = 0;
+			/* A lost HDMI input cannot deliver a final frame-end IRQ.
+			 * Use the existing timeout cleanup only for confirmed loss.
+			 */
+			else if (mode == RKCIF_STREAM_MODE_CAPTURE &&
+				 device_property_read_bool(dev->dev, "pikvm,lt6911c") &&
+				 !v4l2_subdev_call(dev->terminal_sensor.sd, video,
+						   g_input_status, &input_status) &&
+				 (input_status & V4L2_IN_ST_NO_SIGNAL))
 				ret = 0;
 			else
 				ret = wait_event_timeout(stream->wq_stopped,

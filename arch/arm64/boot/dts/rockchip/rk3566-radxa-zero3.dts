@@ -70,6 +70,10 @@
 };
 
 /* Remains disabled until the four-lane HDMI overlay is applied. */
+&mipi_csi2 {
+	pikvm,continuous-csi;
+};
+
 &rkcif_mipi_lvds {
 	pikvm,lt6911c;
 };

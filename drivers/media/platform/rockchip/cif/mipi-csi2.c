@@ -172,6 +172,12 @@ static void csi2_disable(struct csi2_hw *csi2_hw)
 	write_csihost_reg(csi2_hw->base, CSIHOST_MSK2, 0xffffffff);
 }
 
+static bool csi2_continuous(struct csi2_dev *csi2)
+{
+	return csi2->csi_info.csi_num == 1 &&
+	       device_property_read_bool(csi2->dev, "pikvm,continuous-csi");
+}
+
 static void csi2_enable(struct csi2_hw *csi2_hw,
 			enum host_type_t host_type)
 {
@@ -231,7 +237,58 @@ static void csi2_enable(struct csi2_hw *csi2_hw,
 		csi2->is_check_sot_sync = true;
 	}
 
-	write_csihost_reg(base, CSIHOST_RESETN, 1);
+	/* LT6911C is already sending packets. Keep the parser in reset
+	 * while the D-PHY starts, unlike a software-triggered camera.
+	 */
+	write_csihost_reg(base, CSIHOST_RESETN, !csi2_continuous(csi2));
+}
+
+static void csi2_start_continuous(struct csi2_hw *hw)
+{
+	const u32 stopstate = GENMASK(7, 4); /* LP-11 on data lanes 0..3 */
+	ktime_t relax = ktime_add_ms(ktime_get(), 55);
+	ktime_t deadline = ktime_add_ms(relax, 65);
+	ktime_t active = 0;
+
+	/* Ignore transient lane states while the PHY is settling. Require
+	 * a recent HS sample followed by continuous LP-11. A scheduler or
+	 * IRQ gap between two idle samples can hide a complete line, and a
+	 * late release can miss FS. In either case wait for the next edge.
+	 */
+	usleep_range(1000, 1500);
+	do {
+		ktime_t now = ktime_get();
+		u32 state = read_csihost_reg(hw->base, CSIHOST_PHY_STATE);
+
+		if ((state & stopstate) != stopstate) {
+			active = now;
+		} else if (active && ktime_us_delta(now, active) < 200) {
+			/* After a modeset allow a shorter observation, still
+			 * longer than a full line at 720p60 or 2160p24.
+			 */
+			int idle_us = ktime_before(now, relax) ? 100 : 48;
+			ktime_t last = now;
+
+			while ((read_csihost_reg(hw->base, CSIHOST_PHY_STATE) &
+				stopstate) == stopstate) {
+				ktime_t sample = ktime_get();
+
+				if (ktime_us_delta(sample, last) > 5)
+					break;
+				if (ktime_us_delta(sample, now) >= idle_us)
+					goto start;
+				last = sample;
+				cpu_relax();
+			}
+		}
+		usleep_range(30, 60);
+	} while (ktime_before(ktime_get(), deadline));
+	/* Don't cycle the PHY in a partially started pipeline. Leave
+	 * signal loss and timed reopen to the normal capture path.
+	 */
+	dev_warn_ratelimited(hw->dev, "No CSI blanking interval at stream start\n");
+start:
+	write_csihost_reg(hw->base, CSIHOST_RESETN, 1);
 }
 
 static int csi2_hw_start(struct csi2_hw *csi2_hw, enum host_type_t host_type)
@@ -298,6 +355,8 @@ static int csi2_start(struct csi2_dev *csi2)
 	for (i = 0; i < RK_CSI2_ERR_MAX; i++)
 		csi2->err_list[i].cnt = 0;
 
+	if (csi2_continuous(csi2))
+		csi2_start_continuous(csi2->csi2_hw[csi_idx]);
 	return 0;
 
 err_assert_reset:
@@ -990,7 +1049,16 @@ static irqreturn_t rk_csirx_irq1_handler(int irq, void *ctx)
 			csi2_err_strncat(err_str, cur_str);
 		}
 
-		if (csi2->irq1_timestamp == 0 || cur_timestamp - csi2->irq1_timestamp > 1000000000) {
+		/* A free-running transmitter does not restart its sequence at
+		 * one. Keep the counter, but don't let its initial offset use
+		 * the one-second log budget for subsequent packet errors.
+		 */
+		if (val == BIT(8) && !csi2->irq1_timestamp &&
+		    csi2->err_list[RK_CSI2_ERR_FRM_SEQ_ERR].cnt == 1 &&
+		    atomic_read(&csi2->frm_sync_seq) <= 1 &&
+		    csi2_continuous(csi2)) {
+			dev_info(csi2_hw->dev, "Attached to running CSI frame sequence\n");
+		} else if (csi2->irq1_timestamp == 0 || cur_timestamp - csi2->irq1_timestamp > 1000000000) {
 			csi2->irq1_timestamp = cur_timestamp;
 			pr_err("(0x%x)MIPI_CSI2 ERR1:0x%x %s\n", (u32)csi2_hw->res->start, val, err_str);
 		}
